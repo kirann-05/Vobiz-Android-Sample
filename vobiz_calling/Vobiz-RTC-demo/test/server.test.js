@@ -8,7 +8,7 @@ const { createServer, loadConfig } = require('../server');
 const PUBLIC_URL = 'https://sample.example.com';
 const AUTH_ID = 'MA_TEST0001';
 const AUTH_TOKEN = 'test-auth-token-not-real';
-const APP_KEY = 'test-app-key-not-real';
+const APP_KEY = 'test-app-key-not-real-0123456789';
 
 const BASE_ENV = {
     PUBLIC_URL,
@@ -66,7 +66,7 @@ test('health reports what is configured, without secrets', async () => {
         const res = await s.request('/health');
         assert.equal(res.status, 200);
         const body = await res.json();
-        assert.deepEqual(body, { ok: true, signedWebhooks: true, appRoutes: true, accessTokens: true });
+        assert.deepEqual(body, { ok: true, appRoutes: true, accessTokens: true });
         assert.ok(!JSON.stringify(body).includes(AUTH_TOKEN));
     } finally { await s.close(); }
 });
@@ -314,5 +314,57 @@ test('unknown routes are 404, including the removed ones', async () => {
         for (const path of ['/pending-call', '/register-token', '/hold-start', '/add-call', '/call']) {
             assert.equal((await s.request(path, { method: 'POST' })).status, 404, path);
         }
+    } finally { await s.close(); }
+});
+
+test('placeholders from .env.example and short keys count as not set (issue #12)', async () => {
+    const placeholders = await start({
+        APP_KEY: '<a-long-random-string>',
+        VOBIZ_AUTH_TOKEN: '<your-auth-token>',
+        PUBLIC_URL: 'https://<your-public-url>',
+    });
+    try {
+        const res = await placeholders.app('POST', '/calls/transfer', { sip_username: 'alice', to: '+919876543210' }, '<a-long-random-string>');
+        assert.equal(res.status, 503, 'the placeholder is not a key');
+        const health = await (await placeholders.request('/health')).json();
+        assert.equal(health.appRoutes, false);
+        // A webhook "signed" with the public placeholder token is not accepted.
+        const forged = await webhook(placeholders, '/answer', { From: '919876543210' }, { token: '<your-auth-token>' });
+        assert.equal(forged.status, 503);
+        assert.equal(placeholders.calls.length, 0, 'nothing reached Vobiz');
+    } finally { await placeholders.close(); }
+    const short = await start({ APP_KEY: 'abc123' });
+    try {
+        assert.equal((await short.app('POST', '/token?sub=alice', {}, 'abc123')).status, 503);
+        assert.equal((await (await short.request('/health')).json()).appRoutes, false);
+    } finally { await short.close(); }
+});
+
+test('without VOBIZ_AUTH_TOKEN or PUBLIC_URL, webhooks answer 503 instead of accepting anyone (issue #13)', async () => {
+    for (const missing of [{ VOBIZ_AUTH_TOKEN: '' }, { PUBLIC_URL: '' }]) {
+        const s = await start(missing);
+        try {
+            for (const path of ['/answer', '/hangup', '/transfer-bridge?to=bob']) {
+                const res = await s.request(path, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'CallUUID=abc-123' });
+                assert.equal(res.status, 503, `${path} with ${Object.keys(missing)[0]} unset`);
+            }
+            assert.ok(!('signedWebhooks' in await (await s.request('/health')).json()), '/health does not say whether webhooks are signed');
+        } finally { await s.close(); }
+    }
+    const allowed = await start({ VOBIZ_AUTH_TOKEN: '', ALLOW_UNSIGNED_WEBHOOKS: 'true' });
+    try {
+        const res = await allowed.request('/answer', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'From=919876543210' });
+        assert.equal(res.status, 200, 'still possible when asked for explicitly');
+    } finally { await allowed.close(); }
+});
+
+test('a used nonce stays refused after 15 minutes (issue #13)', async (t) => {
+    const s = await start();
+    try {
+        const nonce = crypto.randomUUID();
+        assert.equal((await webhook(s, '/answer', { From: '919876543210' }, { nonce })).status, 200);
+        const realNow = Date.now();
+        t.mock.method(Date, 'now', () => realNow + 16 * 60 * 1000);
+        assert.equal((await webhook(s, '/answer', { From: '919876543210' }, { nonce })).status, 403, 'replay 16 minutes later');
     } finally { await s.close(); }
 });

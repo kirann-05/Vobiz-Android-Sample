@@ -95,7 +95,7 @@ after you have swiped it away.
 
 **Reliability and security (from the SDK and the server)**
 - ✅ Automatic reconnect, re-registration when the app returns to the foreground, ICE restart after a network drop
-- ✅ The Auth Token never leaves the server; every Vobiz webhook is checked against its `X-Vobiz-Signature`
+- ✅ The Auth Token never leaves the server; every Vobiz webhook is checked against its `X-Vobiz-Signature` (without `VOBIZ_AUTH_TOKEN` and `PUBLIC_URL` the webhook routes answer 503)
 - ✅ The app's routes on the server need an app key; plain HTTP is allowed in debug builds only
 
 ## How it works
@@ -373,7 +373,7 @@ the application's **Answer URL** to `<PUBLIC_URL>/answer` and **Hangup URL** to
 
 ```bash
 curl https://<your-public-url>/health
-# {"ok":true,"signedWebhooks":true,"appRoutes":true,"accessTokens":true}
+# {"ok":true,"appRoutes":true,"accessTokens":true}
 ```
 
 A quick tunnel gets a new address every time it starts: update `PUBLIC_URL` and the Answer URL then.
@@ -502,14 +502,14 @@ file.
 | `SIP_ENDPOINT` | Yes (inbound) | — | Who a call to your number rings: `sip:<endpoint>@registrar.vobiz.ai`, or `sip:<identity>_<auth id>@registrar.vobiz.ai` for access tokens. Comma-separate several to ring them together |
 | `VOBIZ_AUTH_ID` | Yes | — | Your Auth ID. `VOBIZ_ACCOUNT_SID`, the old name, still works |
 | `VOBIZ_AUTH_TOKEN` | Yes | — | Your Auth Token: tokens, push registration, transfer and signature checks |
-| `APP_KEY` | Yes (app routes) | — | A long random string the app sends as `X-App-Key`. Without it the app routes answer 503 |
+| `APP_KEY` | Yes (app routes) | — | A random string of at least 24 characters the app sends as `X-App-Key`. Empty, shorter, or still the placeholder from `.env.example`, the app routes answer 503 |
 | `JWT_APP_ID` | Yes (tokens) | — | The application whose Answer URL handles calls from token-signed-in apps |
 | `JWT_TTL_SECONDS` | No | `3600` | Token lifetime, 180 to 86400 |
 | `TOKEN_IDENTITIES` | No | any | Comma-separated identities allowed to get a token. Recommended |
 | `RING_SECONDS` | No | `45` | How long a call to your number rings the app |
 | `DEFAULT_COUNTRY_CODE` | No | `91` | Added to 10-digit numbers |
 | `DEFAULT_DESTINATION` | No | — | Number dialled when a call from the app names none |
-| `ALLOW_UNSIGNED_WEBHOOKS` | No | `false` | `true` skips the signature check. Local experiments only |
+| `ALLOW_UNSIGNED_WEBHOOKS` | No | `false` | `true` skips the signature check. Local experiments only. Without it, webhooks answer 503 until `VOBIZ_AUTH_TOKEN` and `PUBLIC_URL` are set |
 
 Generate an app key with `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`.
 
@@ -822,7 +822,9 @@ This is a sample. Read this section before pointing it at anything that matters.
   `/calls/transfer`, and derive the token identity from the signed-in user, never from the request.
   Until then, set `TOKEN_IDENTITIES`.
 - **Access tokens cannot be revoked.** Keep their lifetime short, and give each user their own identity.
-- **Webhooks are verified.** Keep `ALLOW_UNSIGNED_WEBHOOKS` off outside local experiments.
+- **Webhooks are verified.** The server checks every webhook's signature, and answers 503 rather than
+  accepting unsigned ones when `VOBIZ_AUTH_TOKEN` or `PUBLIC_URL` is missing. A nonce is accepted once
+  for the life of the process. Keep `ALLOW_UNSIGNED_WEBHOOKS` off outside local experiments.
 - **Saved sign-in is encrypted** with `flutter_secure_storage` (Android Keystore / iOS Keychain). An
   endpoint password on a phone can register and place calls billed to your account: issue one endpoint
   per user and rotate it when a phone is lost.

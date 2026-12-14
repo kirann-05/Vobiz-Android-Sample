@@ -8,8 +8,9 @@
 //   * Routes for the app, protected by APP_KEY: access tokens (JWT), the phone's push registration
 //     with Vobiz, and blind transfer. They use your Auth Token, which never leaves this server.
 //
-// Every Vobiz webhook is checked against its X-Vobiz-Signature when VOBIZ_AUTH_TOKEN and
-// PUBLIC_URL are set. Run it with `npm start`; settings are in .env (see .env.example).
+// Every Vobiz webhook is checked against its X-Vobiz-Signature. Without VOBIZ_AUTH_TOKEN and
+// PUBLIC_URL the webhook routes answer 503, unless ALLOW_UNSIGNED_WEBHOOKS=true is set for local
+// experiments. Run it with `npm start`; settings are in .env (see .env.example).
 
 require('dotenv').config({ quiet: true });
 const crypto = require('crypto');
@@ -30,20 +31,23 @@ function clampInt(value, fallback, min, max) {
 
 function loadConfig(env = process.env) {
     const trim = (v) => String(v || '').trim();
+    // A value still holding a placeholder from .env.example, such as <your-auth-token>, is
+    // publicly known, so it counts as not set.
+    const secret = (v) => (hasPlaceholder(v) ? '' : trim(v));
     return {
         port: clampInt(env.PORT, 3000, 1, 65535),
-        publicUrl: trim(env.PUBLIC_URL).replace(/\/+$/, ''),
+        publicUrl: secret(env.PUBLIC_URL).replace(/\/+$/, ''),
         // VOBIZ_ACCOUNT_SID is the old name of VOBIZ_AUTH_ID and still works.
-        authId: trim(env.VOBIZ_AUTH_ID || env.VOBIZ_ACCOUNT_SID),
-        authToken: trim(env.VOBIZ_AUTH_TOKEN),
+        authId: secret(env.VOBIZ_AUTH_ID || env.VOBIZ_ACCOUNT_SID),
+        authToken: secret(env.VOBIZ_AUTH_TOKEN),
         callerId: trim(env.CALLER_ID),
         // Who a call to your Vobiz number rings: one or more SIP URIs, comma separated.
         sipEndpoints: trim(env.SIP_ENDPOINT).split(',').map((s) => s.trim()).filter(Boolean),
         defaultDestination: trim(env.DEFAULT_DESTINATION),
         defaultCountryCode: trim(env.DEFAULT_COUNTRY_CODE) || '91',
         ringSeconds: clampInt(env.RING_SECONDS, 45, 10, 120),
-        appKey: trim(env.APP_KEY),
-        jwtAppId: trim(env.JWT_APP_ID),
+        appKey: secret(env.APP_KEY),
+        jwtAppId: secret(env.JWT_APP_ID),
         jwtTtlSeconds: clampInt(env.JWT_TTL_SECONDS, 3600, 180, 86400),
         // Optional allow-list of access-token identities, comma separated.
         tokenIdentities: trim(env.TOKEN_IDENTITIES).split(',').map((s) => s.trim()).filter(Boolean),
@@ -53,6 +57,10 @@ function loadConfig(env = process.env) {
 }
 
 const REGISTRAR = 'registrar.vobiz.ai';
+// APP_KEY guards the app routes, so a short or guessable one counts as not set.
+const APP_KEY_MIN_LENGTH = 24;
+// Webhook nonces are kept for the life of the process, up to this many (oldest dropped first).
+const MAX_NONCES = 100000;
 const SUB_RE = /^[A-Za-z0-9_-]{1,50}$/;
 const SIP_USER_RE = /^[A-Za-z0-9_.+-]{1,120}$/;
 const E164_RE = /^\+\d{7,15}$/;
@@ -163,8 +171,13 @@ function sipUsername(value) {
 function createServer(config = loadConfig(), deps = {}) {
     const log = deps.log || ((...args) => console.log(new Date().toISOString(), ...args));
     const fetchFn = deps.fetch || globalThis.fetch;
-    const verifySignatures = Boolean(config.authToken && config.publicUrl && !config.allowUnsignedWebhooks);
-    const seenNonces = new Map();
+    // Signatures are checked unless ALLOW_UNSIGNED_WEBHOOKS=true. When they should be checked but
+    // VOBIZ_AUTH_TOKEN or PUBLIC_URL is missing, the webhook routes answer 503 instead of
+    // quietly accepting anyone.
+    const verifySignatures = !config.allowUnsignedWebhooks;
+    const signingReady = Boolean(config.authToken && config.publicUrl);
+    const appKeyReady = config.appKey.length >= APP_KEY_MIN_LENGTH;
+    const seenNonces = new Set();
 
     // ── Live calls, for transfer ─────────────────────────────────────────────
     // The Transfer API wants the call's A-leg CallUUID and the side to move. The A-leg is the
@@ -235,10 +248,11 @@ function createServer(config = loadConfig(), deps = {}) {
                 .update(baseUrl + separator + nonce).digest('base64');
             // A header may carry several comma-separated signatures.
             if (!signature.split(',').some((s) => safeEqual(s.trim(), expected))) continue;
-            const now = Date.now();
-            for (const [n, at] of seenNonces) if (now - at > 15 * 60 * 1000) seenNonces.delete(n);
+            // Kept for the life of the process: forgetting a nonce after a while let a captured
+            // request be replayed later.
             if (seenNonces.has(nonce)) return 'nonce already used (a replayed request)';
-            seenNonces.set(nonce, now);
+            seenNonces.add(nonce);
+            if (seenNonces.size > MAX_NONCES) seenNonces.delete(seenNonces.values().next().value);
             return 'ok';
         }
         return sawSignature
@@ -249,6 +263,7 @@ function createServer(config = loadConfig(), deps = {}) {
     // ── The app's key (X-App-Key) ────────────────────────────────────────────
     function appKeyProblem(req) {
         if (!config.appKey) return [503, 'Set APP_KEY in the server\'s .env, and build the app with the same VOBIZ_APP_KEY'];
+        if (!appKeyReady) return [503, `APP_KEY is too short: use a random string of at least ${APP_KEY_MIN_LENGTH} characters`];
         const sent = String(req.headers['x-app-key'] || '');
         if (!sent || !safeEqual(sent, config.appKey)) return [401, 'Send this server\'s app key in X-App-Key'];
         return null;
@@ -468,11 +483,11 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
             log(`${req.method} ${url.pathname}`);
             try {
                 if (req.method === 'GET' && url.pathname === '/health') {
+                    // Whether webhooks are signed is left out: it would tell a stranger when they are not.
                     return sendJson(res, 200, {
                         ok: true,
-                        signedWebhooks: verifySignatures,
-                        appRoutes: Boolean(config.appKey),
-                        accessTokens: Boolean(config.appKey && config.authId && config.authToken && config.jwtAppId),
+                        appRoutes: appKeyReady,
+                        accessTokens: Boolean(appKeyReady && config.authId && config.authToken && config.jwtAppId),
                     });
                 }
 
@@ -487,6 +502,10 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
 
                 if (!webhookRoutes.has(url.pathname) || !['GET', 'POST'].includes(req.method)) {
                     return sendJson(res, 404, { error: 'Not found' });
+                }
+                if (verifySignatures && !signingReady) {
+                    log(`[webhook] refused ${url.pathname}: set VOBIZ_AUTH_TOKEN and PUBLIC_URL to check signatures (or ALLOW_UNSIGNED_WEBHOOKS=true for local experiments)`);
+                    return sendJson(res, 503, { error: 'Webhook signatures cannot be checked: set VOBIZ_AUTH_TOKEN and PUBLIC_URL' });
                 }
                 if (verifySignatures) {
                     const verdict = checkSignature(req, url.pathname);
@@ -517,7 +536,8 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
             }
         });
     });
-    server.verifySignatures = verifySignatures;
+    server.verifySignatures = verifySignatures && signingReady;
+    server.appKeyReady = appKeyReady;
     return server;
 }
 
@@ -538,9 +558,9 @@ if (require.main === module) {
   CALLER_ID set:              ${yes(config.callerId && !hasPlaceholder(config.callerId))}
   SIP_ENDPOINT (inbound):     ${config.sipEndpoints.map(sipUsername).join(', ') || 'not set'}
   Vobiz credentials set:      ${yes(config.authId && config.authToken)}
-  Webhook signatures checked: ${yes(server.verifySignatures)}${server.verifySignatures ? '' : '  <- set VOBIZ_AUTH_TOKEN and PUBLIC_URL'}
-  App routes (APP_KEY):       ${yes(config.appKey)}
-  Access tokens (JWT_APP_ID): ${yes(config.appKey && config.jwtAppId && config.authId && config.authToken)}
+  Webhook signatures checked: ${server.verifySignatures ? 'yes' : config.allowUnsignedWebhooks ? 'no (ALLOW_UNSIGNED_WEBHOOKS=true)' : 'no, webhooks answer 503  <- set VOBIZ_AUTH_TOKEN and PUBLIC_URL'}
+  App routes (APP_KEY):       ${server.appKeyReady ? 'yes' : config.appKey ? `no, APP_KEY is shorter than ${APP_KEY_MIN_LENGTH} characters` : 'no'}
+  Access tokens (JWT_APP_ID): ${yes(server.appKeyReady && config.jwtAppId && config.authId && config.authToken)}
 -------------------------------------------------------------`);
     });
 }
