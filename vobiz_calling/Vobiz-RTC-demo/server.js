@@ -442,17 +442,24 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
         } catch {
             res.writeHead(400); res.end('Bad request'); return;
         }
+        // A NUL byte passes every check below but makes fs.readFile throw inside this listener,
+        // which would end the process.
+        if (relative.includes('\0')) { res.writeHead(400); res.end('Bad request'); return; }
         const filePath = path.resolve(clientDir, relative);
         const contentTypes = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.png': 'image/png' };
         const contentType = contentTypes[path.extname(filePath).toLowerCase()];
         if (!filePath.startsWith(clientDir + path.sep) || !contentType) {
             res.writeHead(404); res.end('Not found'); return;
         }
-        fs.readFile(filePath, (err, data) => {
-            if (err) { res.writeHead(404); res.end('Not found'); return; }
-            res.writeHead(200, { 'Content-Type': contentType });
-            res.end(data);
-        });
+        try {
+            fs.readFile(filePath, (err, data) => {
+                if (err) { res.writeHead(404); res.end('Not found'); return; }
+                res.writeHead(200, { 'Content-Type': contentType });
+                res.end(data);
+            });
+        } catch {
+            res.writeHead(400); res.end('Bad request');
+        }
     }
 
     const server = http.createServer((req, res) => {
@@ -464,7 +471,15 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
             if (raw.length > 64 * 1024) req.destroy();
         });
         req.on('end', async () => {
-            const url = new URL(req.url, 'http://localhost');
+            // A request target such as "//" is not a URL. Thrown here, outside the try, it became an
+            // unhandled rejection that ended the process, and with it every call's Answer URL.
+            let url;
+            try {
+                url = new URL(req.url, 'http://localhost');
+            } catch {
+                log(`[error] ${req.method}: request target is not a valid URL`);
+                res.writeHead(400); res.end('Bad request'); return;
+            }
             log(`${req.method} ${url.pathname}`);
             try {
                 if (req.method === 'GET' && url.pathname === '/health') {
@@ -524,6 +539,10 @@ ${endpoints.map((e) => `        <User${userHeaders}>${escapeXml(e)}</User>`).joi
 module.exports = { createServer, loadConfig, formatToE164 };
 
 if (require.main === module) {
+    // A backstop: one bad request must not stop the server Vobiz fetches every Answer URL from.
+    process.on('unhandledRejection', (reason) => {
+        console.error(new Date().toISOString(), '[error] unhandled rejection:', reason && reason.message ? reason.message : reason);
+    });
     const config = loadConfig();
     const server = createServer(config);
     server.listen(config.port, () => {

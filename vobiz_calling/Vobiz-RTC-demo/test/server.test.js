@@ -83,6 +83,31 @@ test('static files: only the web client', async () => {
     } finally { await s.close(); }
 });
 
+/** Sends [requestLine] as-is over a socket (fetch would clean up the path); resolves to the status code. */
+function rawRequest(base, requestLine) {
+    const net = require('node:net');
+    const { port } = new URL(base);
+    return new Promise((resolve, reject) => {
+        const socket = net.connect(Number(port), '127.0.0.1', () => {
+            socket.write(`${requestLine}\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+        });
+        let data = '';
+        socket.on('data', (chunk) => { data += chunk; });
+        socket.on('end', () => resolve(Number(data.split(' ')[1])));
+        socket.on('error', reject);
+    });
+}
+
+test('bad requests get 400 and the server keeps running (issue #11)', async () => {
+    const s = await start();
+    try {
+        assert.equal((await s.request('/client/%00.js')).status, 400, 'NUL byte in a client path');
+        assert.equal(await rawRequest(s.base, 'GET /client/%00.js HTTP/1.1'), 400, 'NUL byte, sent raw');
+        assert.equal(await rawRequest(s.base, 'GET // HTTP/1.1'), 400, 'request target that is not a URL');
+        assert.equal((await s.request('/health')).status, 200, 'still answering');
+    } finally { await s.close(); }
+});
+
 test('webhooks need a valid Vobiz signature, used once', async () => {
     const s = await start();
     try {
